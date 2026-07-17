@@ -9,14 +9,18 @@ QUERY/POST"* (Ivan Despot, 2026-07-06).
 endpoint of the family (2026-07-14).
 
 `POST /v1/search/{collection}/hybrid` — fused keyword + vector search, the
-third endpoint (2026-07-16). Near-object and aggregate (under the sibling
-`/v1/aggregate/` root) follow the same shape when built.
+third endpoint (2026-07-16).
+
+`POST /v1/search/{collection}/near-object` — similarity search anchored at
+an existing object's stored vector, the fourth endpoint (2026-07-16).
+Aggregate (under the sibling `/v1/aggregate/` root) follows the same shape
+when built.
 
 > **Status:** draft, POST-only, part of the swagger surface
-> (`openapi-specs/schema.json`, operations `search.nearText`, `search.bm25`
-> and `search.hybrid`). Experimental and **off by default**; enable it per
-> node with `EXPERIMENTAL_REST_SEARCH_ENABLED=true` (gates every endpoint
-> of the family).
+> (`openapi-specs/schema.json`, operations `search.nearText`, `search.bm25`,
+> `search.hybrid` and `search.nearObject`). Experimental and **off by
+> default**; enable it per node with `EXPERIMENTAL_REST_SEARCH_ENABLED=true`
+> (gates every endpoint of the family).
 
 ---
 
@@ -241,11 +245,11 @@ error names `rerank.property` once (regression test in `request_test.go`).
 The camelCase response metadata keys are also now pinned on the wire by an
 acceptance subtest requesting all six metadata keys.
 
-On merging the camelCase decision into the bm25 and hybrid branches, the
-new endpoints' fields followed suit (`queryProperties`, `fusionType` with
-enum value `relativeScore`, `maxVectorDistance`, `targetVector`), and
-their reserved-field tests send the nested `rerank` object, not the
-removed flat pair.
+On merging the camelCase decision into the bm25, hybrid and near-object
+branches, the new endpoints' fields followed suit (`queryProperties`,
+`fusionType` with enum value `relativeScore`, `maxVectorDistance`,
+`targetVector`), and their reserved-field tests send the nested `rerank`
+object, not the removed flat pair.
 
 Also on 2026-07-10 (Copilot review, two rounds): a denied request against
 an alias no longer names the alias target in the 403 (deny on the
@@ -473,17 +477,87 @@ Decision log for the settled points:
    hybrid). The meaningful hybrid metadata keys are `score` and
    `explainScore`.
 
+### 2026-07-16 — fourth endpoint: near-object (search anchored at an object)
+
+`POST /v1/search/{collection}/near-object` — the recipe once more: a new
+`SearchNearObjectRequest = allOf[SearchCommon, {id (required), certainty,
+distance, targetVector}]` definition + regen, a
+`buildNearObjectParams`/`parseNearObject` pair that fills
+`dto.GetParams.NearObject` (`searchparams.NearObject`, the struct the gRPC
+parser fills), and a thin `Handler.NearObject` wrapper over `execute()`. The
+source object's **stored vector anchors the search** — nothing is vectorized
+— so collections without any vectorizer module (client-supplied vectors) are
+fully searchable, and the source object itself comes back as the closest hit
+(distance 0), matching GraphQL/gRPC.
+
+near-object-specific fields (all in the near-object `allOf` extension):
+
+| Field | Type | Behavior |
+|---|---|---|
+| `id` | `strfmt.UUID` (required) | the source object's UUID. Absent or `null` → 422 (swagger required); structurally invalid (incl. explicit `""`) → 422 (swagger `format: uuid` at bind); well-formed but matching no object → **400** from the engine (typed `ErrSourceObjectNotFound`). The handler keeps an empty-id 400 for the direct-call path |
+| `certainty` | `*float64` (ptr) | cosine-only (else 422, deterministic handler check — near-text parity); mutually exclusive with `distance` (else 400, the gRPC rule); outside [0,1] → 400 |
+| `distance` | `*float64` (ptr) | max vector distance from the source object |
+| `targetVector` | `string` | which named vector anchors the search (the source object must carry it); same resolution as near-text (missing on multi-named-vector collection → 422; unknown name → 400) |
+
+Decision log for the settled points:
+
+1. **Unknown id is a 400, not a 404.** The engine/gRPC produce only an
+   opaque `"vector not found"` error here (gRPC surfaces it as a generic
+   failure — there is no status parity to copy), so REST had to pick a
+   tier: 404 stays reserved for the *addressing* context (unknown
+   collection/tenant, as everywhere else in the table), while a body value
+   that names a nonexistent thing is a 400 — exactly the unknown
+   `targetVector` precedent. **Tier note:** a *structurally* bad UUID never
+   reaches the engine — `format: uuid` rejects it at bind → 422 (the
+   request-schema tier), while a well-formed-but-unknown UUID is the
+   handler/engine tier → 400.
+2. **No 502 is declared, and none can occur.** No vectorizer is ever
+   invoked. The engine wraps every near-object vector-resolution failure in
+   `ErrQueryVectorization` (`explorer.searchForTargets` does it for all
+   search types), which the shared `statusFromError` maps to 502 — so the
+   producers in `usecases/traverser/near_params_vector.go` now attach two
+   new typed errors (messages unchanged, drift-guarded):
+   `ErrSourceObjectNotFound` (object missing → 400) and
+   `ErrSourceObjectNoVector` (object exists but has no usable vector for
+   the request — no vector at all, none for the target, or several vectors
+   with no target specified → 422, the data-state tier). Both checks sit
+   **above** the `ErrQueryVectorization` case in `statusFromError` (same
+   ordering constraint as `ErrNoVectorizerModule`). *Review residual
+   (2026-07-16, documentation-completeness — not fixed by design): a
+   near-object resolution failure that is neither typed error (e.g. an
+   exotic vector-type-assert failure inside `classFindVector`) would still
+   surface through the `ErrQueryVectorization` wrap (`explorer.go`
+   `vectorFromParamsForTarget` call site) as a 502 the near-object spec
+   does not declare — realistically unreachable because
+   `findVectorForNearObject` tries the multi-vector path first, and the
+   responder's default branch emits the undeclared status correctly.*
+3. **`certainty`/`distance` mirror near-text**, per the gRPC parser's
+   near-object block: mutual exclusion is the gRPC rule verbatim; the
+   certainty [0,1] range check and the deterministic cosine-only 422
+   (`CheckCertaintyCompatibility` in the handler, `ErrCertaintyIncompatible`
+   parity with the traverser's own `validateGetDistanceParams`) are the
+   near-text handler precedents applied unchanged.
+4. **No `beacon`.** gRPC near-object also accepts a beacon reference; the
+   REST draft ships id-only (the RFC scope) — adding `beacon` later is a
+   safe widening. `searchparams.NearObject.Beacon` stays empty.
+5. **`returnMetadata` certainty is NOT force-cleared** (vector search,
+   same rationale as hybrid); distance/certainty metadata are computed
+   against the source object's vector.
+
 ### Files
 
 - `openapi-specs/schema.json` — paths `/search/{collection}/near-text`,
-  `/search/{collection}/bm25` and `/search/{collection}/hybrid` (POST, tag
-  `search`, operationIds `search.nearText` / `search.bm25` /
-  `search.hybrid`, per-op `consumes: [application/json]`), definitions
+  `/search/{collection}/bm25`, `/search/{collection}/hybrid` and
+  `/search/{collection}/near-object` (POST, tag `search`, operationIds
+  `search.nearText` / `search.bm25` / `search.hybrid` /
+  `search.nearObject`, per-op `consumes: [application/json]`), definitions
   `SearchCommon` (shared base), `SearchNearTextRequest` (=
   `allOf[SearchCommon, near-text-specific]`), `SearchBm25Request` (=
   `allOf[SearchCommon, {query, queryProperties}]`), `SearchHybridRequest`
   (= `allOf[SearchCommon, {query, alpha, fusionType, maxVectorDistance,
-  queryProperties, targetVector}]`), `SearchResponse`,
+  queryProperties, targetVector}]`), `SearchNearObjectRequest` (=
+  `allOf[SearchCommon, {id, certainty, distance, targetVector}]`),
+  `SearchResponse`,
   `SearchResultObject` (the typed
   `{id, properties, references, metadata}` envelope; `properties`/
   `references` are free-form maps) and `SearchResultMetadata` (all-optional
@@ -500,7 +574,8 @@ Decision log for the settled points:
   go-swagger v0.30.4): `adapters/handlers/rest/operations/search/*`,
   `entities/models/search_common.go`, `search_near_text_request.go`,
   `search_bm25_request.go`, `search_hybrid_request.go`,
-  `search_response.go`, `search_result_object.go`,
+  `search_near_object_request.go`, `search_response.go`,
+  `search_result_object.go`,
   `search_result_metadata.go`, `client/search/*`,
   `adapters/handlers/rest/embedded_spec.go`.
 - `adapters/handlers/rest/handlers_search.go` — wires the generated
@@ -515,7 +590,7 @@ Decision log for the settled points:
   gRPC handler's classGetter pattern), `traverser.GetClass`, error→status
   mapping, namespace stripping (`namespacing.StripErrForPrincipal`). It
   delegates the `dto.GetParams` build to a per-type `buildParamsFunc`.
-  `NearText`, `Bm25` and `Hybrid` are thin wrappers passing
+  `NearText`, `Bm25`, `Hybrid` and `NearObject` are thin wrappers passing
   `&body.SearchCommon` + their params builder. `IsSearchRoute` classifies any
   `/v1/search/{collection}/{type}` as a read.
 - `adapters/handlers/rest/search/request.go` — the shared parsers
@@ -537,7 +612,10 @@ Decision log for the settled points:
   `dto.GetParams.HybridSearch` in behavior-sync with the gRPC parser's
   hybrid handling (alpha/fusion defaults from `common_filters`,
   `maxVectorDistance` → distance cutoff, property lowercasing, alpha-gated
-  vectorizer pre-check).
+  vectorizer pre-check). `buildNearObjectParams` (+ `parseNearObject`) fills
+  `dto.GetParams.NearObject` in behavior-sync with the gRPC parser's
+  near-object handling (certainty/distance exclusivity, cosine-only 422,
+  target-vector resolution; no vectorizer pre-check — none is needed).
 - `adapters/handlers/rest/search/reply.go` — traverser output →
   `models.SearchResponse` (shared): per hit the `{id, properties,
   references, metadata}` envelope — `id` always present, the selected
@@ -596,13 +674,13 @@ enforced by the generated model at bind time; the rest are the handler's.
 |---|---|---|
 | malformed JSON body; `query` string form (array-only); wrong field type (incl. a `where` value of the wrong JSON type, e.g. a string for `valueInt`, or `path` as a string) | 400 | `ErrorResponse` |
 | missing body; absent `query`; bad `consistencyLevel`/`returnMetadata` enum; bad `where` `operator` enum | 422 | `ErrorResponse` |
-| empty `query` array / empty concept; unknown `targetVector`; negative paging; paging beyond `QUERY_MAXIMUM_RESULTS`; certainty outside [0,1]; hybrid `alpha` outside [0,1]; both certainty+distance; semantically-invalid `where` (unknown property); unknown property in `returnProperties` | 400 | `ErrorResponse` |
+| empty `query` array / empty concept; unknown `targetVector`; negative paging; paging beyond `QUERY_MAXIMUM_RESULTS`; certainty outside [0,1]; hybrid `alpha` outside [0,1]; both certainty+distance; near-object `id` matching no object (typed `ErrSourceObjectNotFound`); semantically-invalid `where` (unknown property); unknown property in `returnProperties` | 400 | `ErrorResponse` |
 | invalid credentials (bad key/token, via the swagger security layer) | 401 | `ErrorResponse` |
 | no/malformed credentials (anonymous-access middleware, above the swagger layer) | 401 | legacy `{"code","message"}` (parity with existing endpoints) |
 | not authorized for collection/tenant data (checked **before** schema access) | 403 | `ErrorResponse` |
 | unknown collection; unknown tenant | 404 | `ErrorResponse` |
-| no vectorizer (near-text, hybrid above alpha 0) / missing `targetVector` on multi-vector collection / certainty on non-cosine / reserved param present / a keyword-queried property without a searchable index / tenant-vs-MT-config mismatch / tenant not active / `where` on a property with its inverted index disabled / experimental feature not enabled (`EXPERIMENTAL_REST_SEARCH_ENABLED` unset) | 422 | `ErrorResponse` |
-| embedding provider failure (near-text, hybrid — bm25 never vectorizes and declares no 502) | 502 | `ErrorResponse` |
+| no vectorizer (near-text, hybrid above alpha 0) / missing `targetVector` on multi-vector collection / certainty on non-cosine / near-object source object without a usable vector (typed `ErrSourceObjectNoVector`) / reserved param present / a keyword-queried property without a searchable index / tenant-vs-MT-config mismatch / tenant not active / `where` on a property with its inverted index disabled / experimental feature not enabled (`EXPERIMENTAL_REST_SEARCH_ENABLED` unset) | 422 | `ErrorResponse` |
+| embedding provider failure (near-text, hybrid — the only endpoints that declare 502; bm25 and near-object never vectorize) | 502 | `ErrorResponse` |
 | rate limited (traverser) | 429 | `ErrorResponse` — only the traverser's own typed `ErrRateLimit` maps here; an embedding provider's rate-limit error is an ordinary vectorization failure and maps to 502 |
 | other method on the route | 405 + `Allow: POST` | `ErrorResponse` |
 | non-JSON or absent Content-Type | 415 | `ErrorResponse` |
@@ -624,11 +702,13 @@ called out in `TestParseWhere` / `TestParseConsistencyLevel`.
 the producers: `ErrNoVectorizerModule` (usecases/modules),
 `ErrQueryVectorization` (vectorize wrap sites in usecases/traverser +
 usecases/modules, incl. the hybrid vector leg), `ErrCertaintyIncompatible`
-(entities/schema/configvalidation), the tenant sentinels
+(entities/schema/configvalidation), `ErrSourceObjectNotFound` /
+`ErrSourceObjectNoVector` (usecases/traverser/near_params_vector.go, the
+near-object source-object resolution), the tenant sentinels
 (adapters/repos/db/multitenancy), `objects.ErrMultiTenancy`, and the
 handler's own collection-not-found sentinel. **Case order is still
-load-bearing**: a no-vectorizer config error
-surfaces wrapped inside an `ErrQueryVectorization`, so its check precedes
+load-bearing**: a no-vectorizer config error and both source-object errors
+surface wrapped inside an `ErrQueryVectorization`, so their checks precede
 the 502 check — see the comment on the function. The single remaining
 substring fallback is the upstream "could not find class ... in schema"
 (many producers, no sentinel yet; reachable when a collection is deleted
@@ -797,7 +877,8 @@ re-issue the same request:
 - **`search_operator`** (`and`/`or` + `minimum_or_tokens_match`) on bm25 and
   the hybrid keyword leg — the deferred gRPC-parity gap from the 2026-07-14
   decision log; adding it later is a non-breaking widening. Likewise the
-  hybrid `vector` / sub-search params (2026-07-16 entry).
+  hybrid `vector` / sub-search params and the near-object `beacon`
+  (2026-07-16 entries).
 - **RAG params** (`singlePrompt`/`groupedTask`): currently 422; needs
   `Cache-Control: no-store` (or equivalent) when implemented, since
   generation re-invokes paid LLM calls.
