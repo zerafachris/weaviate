@@ -6,14 +6,17 @@ REST Search API family proposed in the RFC *"REST Search API over
 QUERY/POST"* (Ivan Despot, 2026-07-06).
 
 `POST /v1/search/{collection}/bm25` — keyword (BM25F) search, the second
-endpoint of the family (2026-07-14). Hybrid, near-object and aggregate
-(under the sibling `/v1/aggregate/` root) follow the same shape when built.
+endpoint of the family (2026-07-14).
+
+`POST /v1/search/{collection}/hybrid` — fused keyword + vector search, the
+third endpoint (2026-07-16). Near-object and aggregate (under the sibling
+`/v1/aggregate/` root) follow the same shape when built.
 
 > **Status:** draft, POST-only, part of the swagger surface
-> (`openapi-specs/schema.json`, operations `search.nearText` and
-> `search.bm25`). Experimental and **off by default**; enable it per node
-> with `EXPERIMENTAL_REST_SEARCH_ENABLED=true` (gates every endpoint of the
-> family).
+> (`openapi-specs/schema.json`, operations `search.nearText`, `search.bm25`
+> and `search.hybrid`). Experimental and **off by default**; enable it per
+> node with `EXPERIMENTAL_REST_SEARCH_ENABLED=true` (gates every endpoint
+> of the family).
 
 ---
 
@@ -238,10 +241,11 @@ error names `rerank.property` once (regression test in `request_test.go`).
 The camelCase response metadata keys are also now pinned on the wire by an
 acceptance subtest requesting all six metadata keys.
 
-On merging the camelCase decision into the bm25 branch, the new
-endpoint's fields followed suit (`queryProperties`), and its
-reserved-field tests send the nested `rerank` object, not the removed
-flat pair.
+On merging the camelCase decision into the bm25 and hybrid branches, the
+new endpoints' fields followed suit (`queryProperties`, `fusionType` with
+enum value `relativeScore`, `maxVectorDistance`, `targetVector`), and
+their reserved-field tests send the nested `rerank` object, not the
+removed flat pair.
 
 Also on 2026-07-10 (Copilot review, two rounds): a denied request against
 an alias no longer names the alias target in the 403 (deny on the
@@ -407,15 +411,79 @@ Decision log for the three settled points:
    bm25 metadata keys are `score` and `explainScore`; `explainScore` also
    switches on `KeywordRanking.AdditionalExplanations` (gRPC parity).
 
+### 2026-07-16 — third endpoint: hybrid (fused keyword + vector search)
+
+`POST /v1/search/{collection}/hybrid` — the bm25 recipe applied again: a new
+`SearchHybridRequest = allOf[SearchCommon, {query (required), alpha,
+fusionType, maxVectorDistance, queryProperties, targetVector}]`
+definition + regen, a `buildHybridParams`/`parseHybrid` pair that fills
+`dto.GetParams.HybridSearch` (`searchparams.HybridSearch`, the struct the
+gRPC and GraphQL parsers fill), and a thin `Handler.Hybrid` wrapper over the
+generic `execute()`. Everything shared (envelope, one-shape errors,
+authz-before-schema, reserved 422s, the experimental gate, op-mode read
+classification) comes from the shared machinery, pinned by tests.
+
+hybrid-specific fields (all in the hybrid `allOf` extension):
+
+| Field | Type | Behavior |
+|---|---|---|
+| `query` | `string` (required) | one string feeds both legs: scored with BM25F and vectorized server-side. Absent or `null` → 422 (swagger required); explicit `""` → 400 (the bm25 split) |
+| `alpha` | `*float64` (ptr) | weight of the vector leg. Omitted → **0.75** (`common_filters.DefaultAlpha`, the gRPC/GraphQL default); outside [0,1] → 400 (the GraphQL parser's validation — gRPC accepts any float, a known upstream drift we do not copy); `0` = pure keyword search, `1` = pure vector search |
+| `fusionType` | `string` (enum) | `ranked` \| `relativeScore`; other value → 422 (swagger enum; handler keeps a 400 fallback for the direct-call path). Omitted → **relativeScore** (`common_filters.HybridFusionDefault`, the gRPC/GraphQL default-when-omitted) |
+| `maxVectorDistance` | `*float64` (ptr) | vector-distance cutoff (gRPC `Hybrid_VectorDistance` threshold): objects farther than this are dropped from the fused result, including their keyword ranking. Maps to `HybridSearch.Distance` (float32) + `WithDistance` |
+| `queryProperties` | `[]string` | keyword-leg property subset; same gRPC-parity handling as bm25 (first-letter lowercasing, `^boost` pass-through, non-searchable property → typed 422 from the searcher) |
+| `targetVector` | `string` | same semantics as near-text (required on multi-named-vector collections → else 422; unknown name → 400) |
+
+Decision log for the settled points:
+
+1. **Defaults are the platform defaults.** Omitted `alpha` → 0.75 and
+   omitted `fusionType` → relativeScore, both read from
+   `adapters/handlers/graphql/local/common_filters` (`DefaultAlpha`,
+   `HybridFusionDefault`) — the same constants the gRPC parser applies for
+   `FUSION_TYPE_UNSPECIFIED`/unset alpha, so the three APIs cannot drift
+   apart silently.
+2. **The vectorizer pre-check is alpha-gated.** The engine skips the vector
+   leg entirely at `alpha: 0` (`explorer_hybrid.go` only runs it for
+   alpha > 0), so a pure keyword hybrid search works on collections without
+   any vectorizer module. The deterministic no-vectorizer 422 pre-check
+   (near-text's `checkVectorizer`, message now parametrized per search kind)
+   therefore only runs when alpha > 0.
+3. **hybrid declares 502** (bm25 deliberately does not): the vector leg
+   embeds the query server-side, so an embedding-provider failure is real.
+   The engine's hybrid vectorize-input path returned untyped errors (unlike
+   the near-text path), so the two `VectorFromInput`/`MultiVectorFromInput`
+   call sites in `explorer_hybrid.go` now wrap failures in the typed
+   `ErrQueryVectorization` (message unchanged — the type is transparent);
+   a drift guard in `usecases/traverser` pins the attachment. Without a
+   vectorizer module configured the deterministic pre-check answers 422
+   before the engine ever runs.
+4. **No `vector`, no subsearches, no `bm25_search_operator`.** gRPC hybrid
+   accepts a client-supplied query vector and nearText/nearVector
+   sub-searches; the REST draft ships without them (the RFC scope), and the
+   bm25 `search_operator` deferral (2026-07-14) applies to the hybrid
+   keyword leg identically. All are safe widenings later (b6ef0eed
+   asymmetry rule).
+5. **`returnMetadata` `distance`/`certainty` on hybrid: SILENT OMISSION.**
+   The request flags mirror gRPC exactly — hybrid is a vector search, so
+   the certainty flag is NOT force-cleared like bm25's (subject only to the
+   shared cosine-compatibility drop) — but the fused result list carries
+   only scores: the explorer emits `distance` for plain vector searches,
+   never for the hybrid path, so the response omits both keys whatever the
+   flags say (verified live; identical to what gRPC/GraphQL return for
+   hybrid). The meaningful hybrid metadata keys are `score` and
+   `explainScore`.
+
 ### Files
 
-- `openapi-specs/schema.json` — paths `/search/{collection}/near-text` and
-  `/search/{collection}/bm25` (POST, tag `search`, operationIds
-  `search.nearText` / `search.bm25`, per-op
-  `consumes: [application/json]`), definitions `SearchCommon` (shared
-  base), `SearchNearTextRequest` (= `allOf[SearchCommon,
-  near-text-specific]`), `SearchBm25Request` (= `allOf[SearchCommon, {query,
-  queryProperties}]`), `SearchResponse`,
+- `openapi-specs/schema.json` — paths `/search/{collection}/near-text`,
+  `/search/{collection}/bm25` and `/search/{collection}/hybrid` (POST, tag
+  `search`, operationIds `search.nearText` / `search.bm25` /
+  `search.hybrid`, per-op `consumes: [application/json]`), definitions
+  `SearchCommon` (shared base), `SearchNearTextRequest` (=
+  `allOf[SearchCommon, near-text-specific]`), `SearchBm25Request` (=
+  `allOf[SearchCommon, {query, queryProperties}]`), `SearchHybridRequest`
+  (= `allOf[SearchCommon, {query, alpha, fusionType, maxVectorDistance,
+  queryProperties, targetVector}]`), `SearchResponse`,
   `SearchResultObject` (the typed
   `{id, properties, references, metadata}` envelope; `properties`/
   `references` are free-form maps) and `SearchResultMetadata` (all-optional
@@ -431,7 +499,8 @@ Decision log for the three settled points:
 - generated (never hand-edited; `tools/gen-code-from-swagger.sh`, pinned
   go-swagger v0.30.4): `adapters/handlers/rest/operations/search/*`,
   `entities/models/search_common.go`, `search_near_text_request.go`,
-  `search_bm25_request.go`, `search_response.go`, `search_result_object.go`,
+  `search_bm25_request.go`, `search_hybrid_request.go`,
+  `search_response.go`, `search_result_object.go`,
   `search_result_metadata.go`, `client/search/*`,
   `adapters/handlers/rest/embedded_spec.go`.
 - `adapters/handlers/rest/handlers_search.go` — wires the generated
@@ -446,8 +515,8 @@ Decision log for the three settled points:
   gRPC handler's classGetter pattern), `traverser.GetClass`, error→status
   mapping, namespace stripping (`namespacing.StripErrForPrincipal`). It
   delegates the `dto.GetParams` build to a per-type `buildParamsFunc`.
-  `NearText` and `Bm25` are thin wrappers passing `&body.SearchCommon` +
-  their params builder. `IsSearchRoute` classifies any
+  `NearText`, `Bm25` and `Hybrid` are thin wrappers passing
+  `&body.SearchCommon` + their params builder. `IsSearchRoute` classifies any
   `/v1/search/{collection}/{type}` as a read.
 - `adapters/handlers/rest/search/request.go` — the shared parsers
   (`checkReservedFields`/`parsePagination` on `*SearchCommon`, plus
@@ -464,7 +533,11 @@ Decision log for the three settled points:
   where via `filterext.Parse` + `filters.ValidateFilters` (same parser as
   GraphQL/batch-delete), pagination (`autoLimit` → autocut, `*int64` →
   `int`), `returnMetadata` → `additional.Properties`, `returnProperties`
-  incl. one-hop dot-path refs.
+  incl. one-hop dot-path refs. `buildHybridParams` (+ `parseHybrid`) fills
+  `dto.GetParams.HybridSearch` in behavior-sync with the gRPC parser's
+  hybrid handling (alpha/fusion defaults from `common_filters`,
+  `maxVectorDistance` → distance cutoff, property lowercasing, alpha-gated
+  vectorizer pre-check).
 - `adapters/handlers/rest/search/reply.go` — traverser output →
   `models.SearchResponse` (shared): per hit the `{id, properties,
   references, metadata}` envelope — `id` always present, the selected
@@ -523,13 +596,13 @@ enforced by the generated model at bind time; the rest are the handler's.
 |---|---|---|
 | malformed JSON body; `query` string form (array-only); wrong field type (incl. a `where` value of the wrong JSON type, e.g. a string for `valueInt`, or `path` as a string) | 400 | `ErrorResponse` |
 | missing body; absent `query`; bad `consistencyLevel`/`returnMetadata` enum; bad `where` `operator` enum | 422 | `ErrorResponse` |
-| empty `query` array / empty concept; unknown `targetVector`; negative paging; paging beyond `QUERY_MAXIMUM_RESULTS`; certainty outside [0,1]; both certainty+distance; semantically-invalid `where` (unknown property); unknown property in `returnProperties` | 400 | `ErrorResponse` |
+| empty `query` array / empty concept; unknown `targetVector`; negative paging; paging beyond `QUERY_MAXIMUM_RESULTS`; certainty outside [0,1]; hybrid `alpha` outside [0,1]; both certainty+distance; semantically-invalid `where` (unknown property); unknown property in `returnProperties` | 400 | `ErrorResponse` |
 | invalid credentials (bad key/token, via the swagger security layer) | 401 | `ErrorResponse` |
 | no/malformed credentials (anonymous-access middleware, above the swagger layer) | 401 | legacy `{"code","message"}` (parity with existing endpoints) |
 | not authorized for collection/tenant data (checked **before** schema access) | 403 | `ErrorResponse` |
 | unknown collection; unknown tenant | 404 | `ErrorResponse` |
-| no vectorizer (near-text) / missing `targetVector` on multi-vector collection / certainty on non-cosine / reserved param present / a bm25-queried property without a searchable index / tenant-vs-MT-config mismatch / tenant not active / `where` on a property with its inverted index disabled / experimental feature not enabled (`EXPERIMENTAL_REST_SEARCH_ENABLED` unset) | 422 | `ErrorResponse` |
-| embedding provider failure (near-text only — bm25 never vectorizes and declares no 502) | 502 | `ErrorResponse` |
+| no vectorizer (near-text, hybrid above alpha 0) / missing `targetVector` on multi-vector collection / certainty on non-cosine / reserved param present / a keyword-queried property without a searchable index / tenant-vs-MT-config mismatch / tenant not active / `where` on a property with its inverted index disabled / experimental feature not enabled (`EXPERIMENTAL_REST_SEARCH_ENABLED` unset) | 422 | `ErrorResponse` |
+| embedding provider failure (near-text, hybrid — bm25 never vectorizes and declares no 502) | 502 | `ErrorResponse` |
 | rate limited (traverser) | 429 | `ErrorResponse` — only the traverser's own typed `ErrRateLimit` maps here; an embedding provider's rate-limit error is an ordinary vectorization failure and maps to 502 |
 | other method on the route | 405 + `Allow: POST` | `ErrorResponse` |
 | non-JSON or absent Content-Type | 415 | `ErrorResponse` |
@@ -550,7 +623,7 @@ called out in `TestParseWhere` / `TestParseConsistencyLevel`.
 `statusFromError` matches typed errors (`errors.Is`/`errors.As`) attached at
 the producers: `ErrNoVectorizerModule` (usecases/modules),
 `ErrQueryVectorization` (vectorize wrap sites in usecases/traverser +
-usecases/modules), `ErrCertaintyIncompatible`
+usecases/modules, incl. the hybrid vector leg), `ErrCertaintyIncompatible`
 (entities/schema/configvalidation), the tenant sentinels
 (adapters/repos/db/multitenancy), `objects.ErrMultiTenancy`, and the
 handler's own collection-not-found sentinel. **Case order is still
@@ -721,9 +794,10 @@ re-issue the same request:
   `search.Handler` (the 2026-07-06 draft on tag
   `rest-search-querypost-snapshot` is the reference implementation:
   middleware placement, CORS/415/405 handling, op-mode carve-outs).
-- **`search_operator`** (`and`/`or` + `minimum_or_tokens_match`) on bm25 —
-  the deferred gRPC-parity gap from the 2026-07-14 decision log; adding it
-  later is a non-breaking widening.
+- **`search_operator`** (`and`/`or` + `minimum_or_tokens_match`) on bm25 and
+  the hybrid keyword leg — the deferred gRPC-parity gap from the 2026-07-14
+  decision log; adding it later is a non-breaking widening. Likewise the
+  hybrid `vector` / sub-search params (2026-07-16 entry).
 - **RAG params** (`singlePrompt`/`groupedTask`): currently 422; needs
   `Cache-Control: no-store` (or equivalent) when implemented, since
   generation re-invokes paid LLM calls.
